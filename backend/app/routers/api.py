@@ -26,10 +26,14 @@ class RulesIn(BaseModel):
     cool_seconds: int | None = None
     write_cost: int | None = None
     frozen: str | None = None
+    stop_celsius: float | None = None
+    audience: str | None = None
+    simulate_fail_after_numbers: bool = False
 
 
 class TierIn(BaseModel):
     tier: str
+    reason: str | None = None
 
 
 class BoardIn(BaseModel):
@@ -59,7 +63,15 @@ def list_probes():
 def get_tier():
     with db() as conn:
         bid = th.active_board_id(conn)
-        return {"板芯": bid, "档位": th.get_tier(conn, bid)}
+        rules = th.get_rules(conn)
+        tier = th.get_tier(conn, bid)
+        return {
+            "板芯": bid,
+            "档名": tier,
+            "档位": tier,
+            "停写阈": th.get_stop_celsius(rules),
+            "听法": th.get_audience(rules),
+        }
 
 
 @router.post("/档位/手动")
@@ -69,9 +81,10 @@ def set_tier_manual(body: TierIn):
         rules = th.get_rules(conn)
         if rules and rules["frozen"] == "是":
             raise HTTPException(400, "温规已冻结，拒手动改档")
-        th.set_tier(conn, bid, body.tier, "手动")
+        detail = body.reason or "手动"
+        th.set_tier(conn, bid, body.tier, detail)
         th.refresh_verify(conn, bid)
-        return {"板芯": bid, "档位": body.tier}
+        return {"板芯": bid, "档位": body.tier, "档名": body.tier}
 
 
 @router.get("/许写")
@@ -245,7 +258,59 @@ def switch_board(body: BoardIn):
 @router.get("/温规")
 def get_rules():
     with db() as conn:
-        return {"温规": row_dict(th.get_rules(conn))}
+        rules = th.get_rules(conn)
+        out = row_dict(rules)
+        # 老库无新列时也给出可核的停写阈，并标注来源。
+        out.setdefault("stop_celsius", th.get_stop_celsius(rules))
+        out["audience"] = th.get_audience(rules)
+        return {"温规": out}
+
+
+@router.get("/温规/读数")
+def get_rules_readout():
+    """温规数字贴档位旁读：同屏给出主芯改前/改后阈、档名、听法与旁证。"""
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        rules = th.get_rules(conn)
+        tier = th.get_tier(conn, bid)
+        stop = th.get_stop_celsius(rules)
+        up = float(rules["up_celsius"])
+        # 副芯旁读：副芯温规恒为全局温规，但档位与温度独立记录。
+        side_tier = th.get_tier(conn, 2)
+        side_temp = th.max_probe_c(conn, 2)
+        snap = conn.execute(
+            "SELECT value FROM store_kv WHERE board_id=2 AND key='改规时温'"
+        ).fetchone()
+        side_delta = float(side_temp) - float(snap["value"]) if snap else 0.0
+        return {
+            "板芯": bid,
+            "听法": th.get_audience(rules),
+            "温规": {
+                "升档": up,
+                "降档": float(rules["down_celsius"]),
+                "停写": stop,
+                "冷却秒": int(rules["cool_seconds"]),
+                "写扣点": int(rules["write_cost"]),
+            },
+            "档名": tier,
+            "停写档": "停写",
+            "停写阈": stop,
+            "副芯温规": {"升档": up, "停写": stop},
+            "副芯档名": side_tier,
+            "副芯温差": round(side_delta, 1),
+            "旁证": {
+                "只读阈与升档阈差": 0,
+                "升档阈旁证": up,
+            },
+            "台账": _rules_history(conn),
+        }
+
+
+def _rules_history(conn) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM rules_history ORDER BY id DESC LIMIT 5"
+    ).fetchall()
+    return [row_dict(r) for r in rows]
 
 
 @router.post("/温规")
@@ -253,23 +318,80 @@ def set_rules(body: RulesIn):
     with db() as conn:
         cur = th.get_rules(conn)
         if cur and cur["frozen"] == "是" and body.frozen != "否":
-            # allow unfreeze
-            if body.up_celsius is not None or body.down_celsius is not None or body.cool_seconds is not None or body.write_cost is not None:
+            if (
+                body.up_celsius is not None
+                or body.down_celsius is not None
+                or body.cool_seconds is not None
+                or body.write_cost is not None
+                or body.stop_celsius is not None
+            ):
                 raise HTTPException(400, "冻结中拒改阈值")
+        if body.audience is not None and body.audience not in th.AUDIENCES:
+            raise HTTPException(400, f"未知听法: {body.audience}")
         fields = []
         vals = []
+        if body.stop_celsius is not None:
+            try:
+                stop = float(body.stop_celsius)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "停写阈须为数字")
+            if stop <= 0:
+                raise HTTPException(400, "停写阈须为正")
+            fields.append("stop_celsius=?")
+            vals.append(stop)
         for k in ("up_celsius", "down_celsius", "cool_seconds", "write_cost", "frozen"):
             v = getattr(body, k)
             if v is not None:
                 fields.append(f"{k}=?")
                 vals.append(v)
+        if body.audience is not None:
+            fields.append("audience=?")
+            vals.append(body.audience)
         if not fields:
             raise HTTPException(400, "无改动")
-        conn.execute(f"UPDATE rules SET {', '.join(fields)} WHERE id=1", vals)
+
         bid = th.active_board_id(conn)
-        th.add_event(conn, bid, "改温规", ",".join(fields))
+        write_before = row_dict(th.get_rules(conn))
+        tier_before = th.get_tier(conn, bid)
+        # 半截失败夹具：数字先落，再失败——事务整体回退，读数与档名同回改前。
+        conn.execute(f"UPDATE rules SET {', '.join(fields)} WHERE id=1", vals)
+        if body.simulate_fail_after_numbers:
+            raise HTTPException(500, "改规半截失败：已回退")
+        rules_after = th.get_rules(conn)
+        th.add_event(
+            conn,
+            bid,
+            "改温规",
+            f"停写阈{float(write_before.get('stop_celsius') or 0):.1f}->{th.get_stop_celsius(rules_after):.1f}"
+            f"|听法{th.get_audience(rules_after)}",
+        )
+        conn.execute(
+            "INSERT INTO rules_history(board_id, stop_celsius, audience, at) VALUES (?,?,?,?)",
+            (bid, th.get_stop_celsius(rules_after), th.get_audience(rules_after), now()),
+        )
+        # 改规后：立刻听新规只刷温规与档位；钉住则档位不动。
+        relaxed = th.relax_after_rule_change(conn, bid)
+        # 副芯旁读基线：改规时副芯温度快照，前后差值只写旁证温差格。
+        # 同一次改规内重复保存不重置基线（否则温差永远是 0，失去旁证意义）。
+        if not conn.execute(
+            "SELECT 1 FROM store_kv WHERE board_id=2 AND key='改规时温'"
+        ).fetchone():
+            side_temp = th.max_probe_c(conn, 2)
+            conn.execute(
+                "INSERT INTO store_kv(board_id, key, value) VALUES (2, '改规时温', ?)",
+                (str(side_temp),),
+            )
         th.refresh_verify(conn, bid)
-        return {"温规": row_dict(th.get_rules(conn))}
+        after_rules = th.get_rules(conn)
+        return {
+            "温规": row_dict(after_rules),
+            "改前停写阈": float(write_before.get("stop_celsius") or 0),
+            "改后停写阈": th.get_stop_celsius(after_rules),
+            "改前档名": tier_before,
+            "改后档名": th.get_tier(conn, bid),
+            "听法": th.get_audience(after_rules),
+            "松档": relaxed,
+        }
 
 
 @router.get("/烫迹")

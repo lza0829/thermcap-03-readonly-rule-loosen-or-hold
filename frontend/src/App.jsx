@@ -16,13 +16,13 @@ import Force from "./pages/Force";
 const links = [
   ["/", "探温"],
   ["/tier", "档位"],
+  ["/rules", "温规"],
   ["/admit", "许写"],
+  ["/trail", "烫迹"],
   ["/load", "负载"],
   ["/cool", "冷却"],
   ["/budget", "预算"],
   ["/board", "板芯"],
-  ["/rules", "温规"],
-  ["/trail", "烫迹"],
   ["/half", "半烫"],
   ["/verify", "烫核"],
   ["/force", "急冷"]

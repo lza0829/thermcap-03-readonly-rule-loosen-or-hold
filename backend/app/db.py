@@ -64,7 +64,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
           down_celsius REAL NOT NULL,
           cool_seconds INTEGER NOT NULL,
           write_cost INTEGER NOT NULL,
-          frozen TEXT NOT NULL DEFAULT '否'
+          frozen TEXT NOT NULL DEFAULT '否',
+          stop_celsius REAL,
+          audience TEXT NOT NULL DEFAULT '立刻听新规'
         );
         CREATE TABLE IF NOT EXISTS write_log (
           id INTEGER PRIMARY KEY,
@@ -111,5 +113,24 @@ def init_schema(conn: sqlite3.Connection) -> None:
           value TEXT NOT NULL,
           PRIMARY KEY(board_id, key)
         );
+        CREATE TABLE IF NOT EXISTS rules_history (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          stop_celsius REAL NOT NULL,
+          audience TEXT NOT NULL,
+          at TEXT NOT NULL
+        );
         '''
     )
+    # 老库补列：停写阈、听法常驻，进程重开后可读。
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(rules)").fetchall()}
+    if "stop_celsius" not in cols:
+        conn.execute("ALTER TABLE rules ADD COLUMN stop_celsius REAL")
+        row = conn.execute("SELECT up_celsius FROM rules WHERE id=1").fetchone()
+        if row:
+            conn.execute(
+                "UPDATE rules SET stop_celsius=? WHERE id=1",
+                (float(row["up_celsius"]) + 15.0,),
+            )
+    if "audience" not in cols:
+        conn.execute("ALTER TABLE rules ADD COLUMN audience TEXT NOT NULL DEFAULT '立刻听新规'")
